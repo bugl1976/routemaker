@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Créateur de parcours</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#222}
+#map{position:absolute;inset:0}
+#panel{position:absolute;top:10px;left:10px;width:300px;max-height:calc(100% - 20px);overflow:auto;background:#fff;border-radius:12px;box-shadow:0 2px 12px rgba(0,0,0,.25);padding:14px;z-index:500;font-size:14px}
+#panel h1{font-size:17px;margin:0 0 10px}
+label{display:block;margin-bottom:10px;font-weight:600;font-size:13px}
+input,select{display:block;width:100%;margin-top:4px;padding:9px;font:inherit;font-weight:400;border:1px solid #ccc;border-radius:8px}
+.stats{display:flex;justify-content:space-between;background:#f4f4f4;border-radius:8px;padding:10px;margin:10px 0;text-align:center;font-size:12px}
+.stats b{display:block;font-size:20px;color:#e4572e}
+.row{display:flex;gap:8px;margin-bottom:8px}
+button{flex:1;padding:10px;font:inherit;border:0;border-radius:8px;background:#2d6a4f;color:#fff;cursor:pointer}
+button.secondary{background:#777}
+#status{min-height:1.2em;color:#b00020;font-size:13px;margin:6px 0}
+.hint{color:#666;font-size:12px;margin:4px 0 0}
+@media (max-width:640px){
+  #panel{top:auto;bottom:10px;left:10px;right:10px;width:auto;max-height:50%}
+}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="panel">
+  <h1>Créateur de parcours</h1>
+  <label>Nom du parcours
+    <input id="name" value="Mon parcours">
+  </label>
+  <label>Activité
+    <select id="usage"></select>
+  </label>
+  <label>Clé GraphHopper (facultatif)
+    <input id="key" type="password" placeholder="Sans clé : tracé en ligne droite">
+  </label>
+
+  <div class="stats">
+    <div><b id="dist">0.00</b>km</div>
+    <div><b id="up">—</b>D+ (m)</div>
+    <div><b id="down">—</b>D- (m)</div>
+  </div>
+
+  <div class="row">
+    <button class="secondary" id="undo">Annuler le dernier point</button>
+    <button class="secondary" id="clear">Effacer</button>
+  </div>
+  <div class="row">
+    <button id="exportGpx">Exporter GPX</button>
+    <button id="exportJson">Exporter JSON</button>
+  </div>
+  <label>Importer un parcours (GPX ou JSON)
+    <input id="import" type="file" accept=".gpx,.json,application/gpx+xml,application/json">
+  </label>
+
+  <p id="status"></p>
+  <p class="hint">Cliquez sur la carte pour ajouter des étapes.</p>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+
+const PROFILES = {
+  "Randonnée": "hike",
+  "Course à pied": "foot",
+  "Marche urbaine": "foot",
+  "VTT": "mtb",
+  "Vélo de route": "racingbike",
+  "Vélo urbain": "bike",
+  "Voiture": "car"
+};
+
+for (const label of Object.keys(PROFILES)) {
+  const o = document.createElement("option");
+  o.textContent = label;
+  $("usage").appendChild(o);
+}
+
+try { $("key").value = localStorage.getItem("gh_key") || ""; } catch (e) {}
+
+const map = L.map("map").setView([46.6, 2.4], 6);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19,
+  attribution: "© OpenStreetMap"
+}).addTo(map);
+
+const layers = L.layerGroup().addTo(map);
+
+let wps = [];        // étapes cliquées : [lat, lng]
+let track = null;    // tracé courant : [lat, lng, altitude|null]
+let imported = false;
+let reqId = 0;
+
+function setStatus(msg) { $("status").textContent = msg; }
+
+function hav(a, b) {
+  const R = 6371000, t = Math.PI / 180;
+  const dLat = (b[0] - a[0]) * t, dLng = (b[1] - a[1]) * t;
+  const x = Math.sin(dLat / 2) ** 2 +
+            Math.cos(a[0] * t) * Math.cos(b[0] * t) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+
+// Dénivelé avec seuil de 3 m pour ne pas compter le bruit des altitudes
+function gainLoss(pts) {
+  let up = 0, down = 0, ref = null;
+  for (const p of pts) {
+    if (p[2] == null) continue;
+    if (ref === null) { ref = p[2]; continue; }
+    const d = p[2] - ref;
+    if (Math.abs(d) >= 3) {
+      if (d > 0) up += d; else down -= d;
+      ref = p[2];
+    }
+  }
+  return { up, down };
+}
+
+function drawTrack() {
+  if (!track || track.length < 2) return;
+  L.polyline(track.map(p => [p[0], p[1]]), { color: "#e4572e", weight: 5 }).addTo(layers);
+}
+
+function updateStats() {
+  const pts = track || [];
+  let d = 0;
+  for (let i = 1; i < pts.length; i++) d += hav(pts[i - 1], pts[i]);
+  $("dist").textContent = (d / 1000).toFixed(2);
+  const hasEle = pts.some(p => p[2] != null);
+  const g = gainLoss(pts);
+  $("up").textContent = hasEle ? Math.round(g.up) : "—";
+  $("down").textContent = hasEle ? Math.round(g.down) : "—";
+}
+
+async function recompute() {
+  const id = ++reqId;
+  layers.clearLayers();
+  wps.forEach(p => L.circleMarker(p, {
+    radius: 6, color: "#fff", weight: 2, fillColor: "#e4572e", fillOpacity: 1
+  }).addTo(layers));
+
+  if (imported) { drawTrack(); updateStats(); return; }
+
+  if (wps.length < 2) {
+    track = null;
+    updateStats();
+    setStatus("");
+    return;
+  }
+
+  const key = $("key").value.trim();
+  if (!key) {
+    track = wps.map(p => [p[0], p[1], null]);
+    drawTrack();
+    updateStats();
+    setStatus("Tracé en ligne droite : ajoutez une clé pour suivre les chemins.");
+    return;
+  }
+
+  setStatus("Calcul de l'itinéraire…");
+  try {
+    const profile = PROFILES[$("usage").value];
+    const params = wps.map(p => `point=${p[0]},${p[1]}`).join("&");
+    const url = `https://graphhopper.com/api/1/route?${params}&profile=${profile}` +
+      `&elevation=true&points_encoded=false&calc_points=true&instructions=false` +
+      `&key=${encodeURIComponent(key)}`;
+    const r = await fetch(url);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const data = await r.json();
+    if (id !== reqId) return;
+    track = data.paths[0].points.coordinates.map(c => [c[1], c[0], c[2] ?? null]);
+    layers.clearLayers();
+    wps.forEach(p => L.circleMarker(p, {
+      radius: 6, color: "#fff", weight: 2, fillColor: "#e4572e", fillOpacity: 1
+    }).addTo(layers));
+    drawTrack();
+    updateStats();
+    setStatus("");
+  } catch (err) {
+    if (id !== reqId) return;
+    track = wps.map(p => [p[0], p[1], null]);
+    layers.clearLayers();
+    wps.forEach(p => L.circleMarker(p, {
+      radius: 6, color: "#fff", weight: 2, fillColor: "#e4572e", fillOpacity: 1
+    }).addTo(layers));
+    drawTrack();
+    updateStats();
+    setStatus("Calcul impossible (" + err.message + "). Tracé en ligne droite affiché.");
+  }
+}
+
+map.on("click", e => {
+  if (imported) { imported = false; wps = []; track = null; }
+  wps.push([e.latlng.lat, e.latlng.lng]);
+  recompute();
+});
+
+$("undo").addEventListener("click", () => {
+  if (imported) return;
+  wps.pop();
+  if (wps.length === 0) track = null;
+  recompute();
+});
+
+$("clear").addEventListener("click", () => {
+  wps = []; track = null; imported = false;
+  layers.clearLayers();
+  updateStats();
+  setStatus("");
+});
+
+$("usage").addEventListener("change", () => { if (!imported) recompute(); });
+
+$("key").addEventListener("change", () => {
+  try { localStorage.setItem("gh_key", $("key").value.trim()); } catch (e) {}
+  if (!imported) recompute();
+});
+
+function esc(s) {
+  return String(s).replace(/[<>&"]/g, c => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[c]));
+}
+
+function download(filename, type, content) {
+  const blob = new Blob([content], { type });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+function baseName() {
+  return ($("name").value.trim().replace(/[^\p{L}\p{N}_-]+/gu, "_")) || "parcours";
+}
+
+function requireTrack() {
+  if (!track || track.length < 2) { setStatus("Rien à exporter : tracez un parcours d'abord."); return false; }
+  return true;
+}
+
+$("exportGpx").addEventListener("click", () => {
+  if (!requireTrack()) return;
+  const name = esc($("name").value.trim() || "Parcours");
+  const pts = track.map(p =>
+    `<trkpt lat="${p[0]}" lon="${p[1]}">${p[2] != null ? `<ele>${p[2]}</ele>` : ""}</trkpt>`
+  ).join("");
+  const gpx = `<?xml version="1.0" encoding="UTF-8"?>` +
+    `<gpx version="1.1" creator="Créateur de parcours" xmlns="http://www.topografix.com/GPX/1/1">` +
+    `<metadata><name>${name}</name></metadata>` +
+    `<trk><name>${name}</name><trkseg>${pts}</trkseg></trk></gpx>`;
+  download(baseName() + ".gpx", "application/gpx+xml", gpx);
+  setStatus("GPX exporté.");
+});
+
+$("exportJson").addEventListener("click", () => {
+  if (!requireTrack()) return;
+  const data = {
+    format: "parcours-v1",
+    name: $("name").value.trim() || "Parcours",
+    usage: $("usage").value,
+    waypoints: wps,
+    track: track.map(p => [p[0], p[1], p[2]])
+  };
+  download(baseName() + ".json", "application/json", JSON.stringify(data, null, 2));
+  setStatus("JSON exporté.");
+});
+
+$("import").addEventListener("change", async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  try {
+    const text = await f.text();
+    let pts, name;
+    if (/\.gpx$/i.test(f.name) || text.trim().startsWith("<")) {
+      const doc = new DOMParser().parseFromString(text, "application/xml");
+      if (doc.querySelector("parsererror")) throw new Error("fichier XML invalide");
+      let nodes = [...doc.querySelectorAll("trkpt")];
+      if (!nodes.length) nodes = [...doc.querySelectorAll("rtept")];
+      if (!nodes.length) nodes = [...doc.querySelectorAll("wpt")];
+      pts = nodes.map(n => {
+        const ele = n.querySelector("ele");
+        return [+n.getAttribute("lat"), +n.getAttribute("lon"), ele ? +ele.textContent : null];
+      });
+      const nm = doc.querySelector("metadata > name, trk > name");
+      name = nm ? nm.textContent : null;
+    } else {
+      const data = JSON.parse(text);
+      pts = (data.track || data.waypoints || []).map(p => [p[0], p[1], p[2] ?? null]);
+      name = data.name;
+      if (data.usage && PROFILES[data.usage]) $("usage").value = data.usage;
+    }
+    if (pts.length < 2) throw new Error("parcours vide");
+    wps = [];
+    imported = true;
+    track = pts;
+    if (name) $("name").value = name;
+    recompute();
+    map.fitBounds(L.latLngBounds(pts.map(p => [p[0], p[1]])), { padding: [40, 40] });
+    setStatus("Parcours importé : " + pts.length + " points. Cliquer sur la carte en crée un nouveau.");
+  } catch (err) {
+    setStatus("Import impossible : " + err.message);
+  }
+  e.target.value = "";
+});
+
+updateStats();
+</script>
+</body>
+</html>
